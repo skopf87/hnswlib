@@ -6,7 +6,11 @@
 #include <assert.h>
 #include <stdlib.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cmath>
+#include <type_traits>
 #include <iostream>
 #include <limits>
 #include <list>
@@ -189,6 +193,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     }
 
     void clear() {
+        disableQuantizedSearch();
         free(data_level0_memory_);
         data_level0_memory_ = nullptr;
         for (tableint i = 0; i < cur_element_count; i++) {
@@ -201,6 +206,497 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         linkLists_ = nullptr;
         cur_element_count = 0;
         visited_list_pool_.reset(nullptr);
+    }
+
+
+    // ------------------------------------------------------------------
+    // Optional quantized search (off by default, does not change the file
+    // format): every vector additionally gets an 8-bit code with per-vector
+    // scaling (LVQ-style, Aguerrebere et al., VLDB 2023). The base-layer
+    // traversal reads only these compact codes (about 4x fewer cache lines
+    // than float32); the final ef candidates are re-ranked with exact
+    // distances. Only for float vectors with L2 or inner-product distance,
+    // and only used when no filter and no deleted elements are involved.
+    // Codes are not saved; call enableQuantizedSearch() again after loading.
+    // ------------------------------------------------------------------
+    enum QuantMetric { QUANT_L2 = 0, QUANT_IP = 1 };
+    static const size_t kQuantHeader = 3 * sizeof(float);  // lo, delta, squared norm of the reconstruction
+
+    unsigned char *quant_codes_{nullptr};
+    size_t quant_stride_{0};
+    size_t quant_dim_{0};
+    int quant_metric_{QUANT_L2};
+    int quant_bits_{8};
+    float quant_auto_agreement_{-1.0f};
+    static constexpr float kQuantAutoMinAgreement = 0.95f;
+    static constexpr float kQuantAutoMinSpeedup = 1.05f;  // 4 bits must be at least 5 % faster
+    float quant_auto_speedup_{-1.0f};
+    static const int kQuantAutoTimingPairs = 7;
+    static const size_t kQuantIntMinDim = 256;  // from this dimension on, 8-bit codes use the integer kernel
+    std::vector<float> quant_mean_;
+    // Number of candidates re-ranked exactly = k * factor (0 = all ef candidates, the default).
+    size_t quant_rerank_factor_{0};
+    void setQuantizedRerankFactor(size_t factor) { quant_rerank_factor_ = factor; }
+
+    bool quantizedSearchEnabled() const { return quant_codes_ != nullptr; }
+    size_t quantCodeBytes() const { return quant_bits_ == 8 ? quant_dim_ : (quant_dim_ + 1) / 2; }
+
+    void disableQuantizedSearch() {
+        free(quant_codes_);
+        quant_codes_ = nullptr;
+    }
+
+    // Must not run concurrently with other operations on the index.
+    // bits = 8 (default), 4, or 0 for an automatic choice.
+    // 4-bit codes halve the memory read per vector during the traversal at the price of
+    // coarser estimates. That pays off for high-dimensional data and hurts otherwise, so
+    // bits = 0 picks 4 only if (a) a sample of searches shows that the 4-bit codes lose
+    // almost no top-k results (quantizedAgreement at ef = 2k >= kQuantAutoMinAgreement)
+    // and (b) a timing of top-k searches shows 4 bits to be at least kQuantAutoMinSpeedup
+    // times as fast on this machine; otherwise 8. k = auto_k (default 10): pass the k you
+    // search with, because the better choice can depend on it (on a 128-dimensional test
+    // set both were equally fast at k = 10, but 4 bits were 1.1x faster at k = 100).
+    // Because (b) is a measurement, the
+    // choice can differ between runs when both variants are about equally fast; pass 4
+    // or 8 explicitly for a fixed choice. Indexes with fewer than 1000 elements use 8.
+    void enableQuantizedSearch(QuantMetric metric, int bits = 8, size_t auto_k = 10) {
+        if (bits == 0) {
+            auto_k = std::max<size_t>(1, auto_k);
+            quant_auto_agreement_ = -1.0f;
+            quant_auto_speedup_ = -1.0f;
+            if (cur_element_count < 1000) {
+                enableQuantizedSearchFixed(metric, 8);
+                return;
+            }
+            enableQuantizedSearchFixed(metric, 4);
+            quant_auto_agreement_ = quantizedAgreement(512, auto_k, 2 * auto_k);
+            if (quant_auto_agreement_ < kQuantAutoMinAgreement) {
+                enableQuantizedSearchFixed(metric, 8);
+                return;
+            }
+            // (b) 4 bits must also be measurably faster on this machine: a slow kernel
+            // (e.g. no SIMD path) would otherwise make the "smaller" codes slower.
+            // Both code sets are kept while timing (temporarily d + d/2 bytes per vector),
+            // so 4 and 8 bits can be timed in alternating pairs; the median ratio decides.
+            unsigned char *codes4 = quant_codes_;
+            const size_t stride4 = quant_stride_;
+            quant_codes_ = nullptr;  // keep the 4-bit codes alive across the next call
+            enableQuantizedSearchFixed(metric, 8);
+            unsigned char *codes8 = quant_codes_;
+            const size_t stride8 = quant_stride_;
+            auto use = [&](int b) {
+                quant_codes_ = b == 4 ? codes4 : codes8;
+                quant_stride_ = b == 4 ? stride4 : stride8;
+                quant_bits_ = b;
+            };
+            std::vector<double> ratios;
+            for (int r = 0; r < kQuantAutoTimingPairs; r++) {
+                double t[2];
+                for (int k = 0; k < 2; k++) {
+                    int b = (k == 0) == (r % 2 == 0) ? 4 : 8;  // alternate the order
+                    use(b);
+                    t[b == 4 ? 0 : 1] = quantizedSearchSeconds(1024, std::max<size_t>(50, 2 * auto_k), 1, auto_k);
+                }
+                if (t[0] > 0) ratios.push_back(t[1] / t[0]);
+            }
+            std::sort(ratios.begin(), ratios.end());
+            quant_auto_speedup_ = ratios.empty() ? -1.0f : (float) ratios[ratios.size() / 2];
+            const int chosen = quant_auto_speedup_ >= kQuantAutoMinSpeedup ? 4 : 8;
+            free(chosen == 4 ? codes8 : codes4);
+            use(chosen);
+            return;
+        }
+        enableQuantizedSearchFixed(metric, bits);
+    }
+
+    int quantizedBits() const { return quant_codes_ ? quant_bits_ : 0; }
+    // Agreement measured by the last automatic choice (-1 if it was decided without measuring).
+    float quantizedAutoAgreement() const { return quant_auto_agreement_; }
+    // Speedup of 4 over 8 bits measured by the last automatic choice (-1 if not measured).
+    float quantizedAutoSpeedup() const { return quant_auto_speedup_; }
+
+    // Fastest of `reps` timed passes over a fixed sample of indexed points as queries.
+    double quantizedSearchSeconds(size_t samples, size_t ef, int reps, size_t k = 10) {
+        size_t n = cur_element_count;
+        if (!quant_codes_ || n == 0) return 0;
+        size_t step = std::max<size_t>(1, n / samples);
+        size_t saved_ef = ef_;
+        ef_ = ef;
+        double best = -1;
+        size_t sink = 0;
+        for (int r = -1; r < reps; r++) {  // r = -1: warm-up
+            auto t0 = std::chrono::steady_clock::now();
+            for (size_t id = 0; id < n; id += step) sink += this->searchKnn(getDataByInternalId((tableint) id), k).size();
+            double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (r >= 0 && (best < 0 || t < best)) best = t;
+        }
+        ef_ = saved_ef;
+        return sink ? best : 0;
+    }
+
+    void enableQuantizedSearchFixed(QuantMetric metric, int bits) {
+        if (!std::is_same<dist_t, float>::value || data_size_ == 0 || data_size_ % sizeof(float) != 0)
+            HNSWLIB_THROW_RUNTIME_ERROR("Quantized search requires float vectors");
+        if (bits != 4 && bits != 8)
+            HNSWLIB_THROW_RUNTIME_ERROR("Quantized search supports 4 or 8 bits");
+        disableQuantizedSearch();
+        quant_metric_ = metric;
+        quant_bits_ = bits;
+        quant_dim_ = data_size_ / sizeof(float);
+        quant_stride_ = (kQuantHeader + quantCodeBytes() + 15) & ~(size_t)15;
+        std::vector<double> acc(quant_dim_, 0.0);
+        for (tableint i = 0; i < cur_element_count; i++) {
+            const float *x = (const float *) getDataByInternalId(i);
+            for (size_t j = 0; j < quant_dim_; j++) acc[j] += x[j];
+        }
+        quant_mean_.assign(quant_dim_, 0.0f);
+        if (cur_element_count)
+            for (size_t j = 0; j < quant_dim_; j++) quant_mean_[j] = (float)(acc[j] / cur_element_count);
+        unsigned char *codes = (unsigned char *) malloc(max_elements_ * quant_stride_);
+        if (codes == nullptr)
+            HNSWLIB_THROW_RUNTIME_ERROR("Not enough memory: enableQuantizedSearch failed to allocate codes");
+        adviseHugePages(codes, max_elements_ * quant_stride_);
+        quant_codes_ = codes;
+        for (tableint i = 0; i < cur_element_count; i++) encodeQuantized(i);
+    }
+
+    void encodeQuantized(tableint id) {
+        const float *x = (const float *) getDataByInternalId(id);
+        unsigned char *p = quant_codes_ + (size_t) id * quant_stride_;
+        const size_t d = quant_dim_;
+        float lo = std::numeric_limits<float>::max(), hi = std::numeric_limits<float>::lowest();
+        for (size_t j = 0; j < d; j++) {
+            float t = x[j] - quant_mean_[j];
+            lo = std::min(lo, t);
+            hi = std::max(hi, t);
+        }
+        const float levels = quant_bits_ == 8 ? 255.0f : 15.0f;
+        float delta = (hi - lo) / levels;
+        if (!(delta > 0)) delta = 1.0f;
+        float norm2 = 0;
+        unsigned char *codes = p + kQuantHeader;
+        if (quant_bits_ == 4) memset(codes, 0, quantCodeBytes());
+        for (size_t j = 0; j < d; j++) {
+            float c = std::floor((x[j] - quant_mean_[j] - lo) / delta + 0.5f);
+            c = std::min(levels, std::max(0.0f, c));
+            if (quant_bits_ == 8) {
+                codes[j] = (unsigned char) c;
+            } else {  // two dimensions per byte: even one in the low nibble
+                codes[j >> 1] |= (unsigned char) ((unsigned) c << ((j & 1) * 4));
+            }
+            float r = lo + delta * c;
+            norm2 += r * r;
+        }
+        float header[3] = {lo, delta, quant_metric_ == QUANT_L2 ? norm2 : 0.0f};
+        memcpy(p, header, sizeof(header));
+    }
+
+    static inline float quantDot(const float *q, const unsigned char *c, size_t d) {
+        size_t i = 0;
+        float res = 0;
+#if defined(USE_AVX512) && defined(__AVX512F__)
+        __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+        for (; i + 32 <= d; i += 32) {
+            __m512 v0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *) (c + i))));
+            __m512 v1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *) (c + i + 16))));
+            acc0 = _mm512_fmadd_ps(v0, _mm512_loadu_ps(q + i), acc0);
+            acc1 = _mm512_fmadd_ps(v1, _mm512_loadu_ps(q + i + 16), acc1);
+        }
+        for (; i + 16 <= d; i += 16) {
+            __m512 v0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *) (c + i))));
+            acc0 = _mm512_fmadd_ps(v0, _mm512_loadu_ps(q + i), acc0);
+        }
+        res = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+#elif defined(USE_AVX) && defined(__AVX2__)
+        __m256 acc = _mm256_setzero_ps();
+        for (; i + 8 <= d; i += 8) {
+            __m256 v = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *) (c + i))));
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(v, _mm256_loadu_ps(q + i)));
+        }
+        float tmp[8];
+        _mm256_storeu_ps(tmp, acc);
+        res = tmp[0] + tmp[1] + tmp[2] + tmp[3] + tmp[4] + tmp[5] + tmp[6] + tmp[7];
+#endif
+        for (; i < d; i++) res += q[i] * (float) c[i];
+        return res;
+    }
+
+    // Kernel for 4-bit codes: packed nibbles times the query quantized to int16.
+    // q must be zero-padded to a multiple of 32 entries.
+    static inline int32_t quantDot4(const int16_t *q, const unsigned char *c, size_t d) {
+#if defined(USE_AVX512) && defined(__AVX512BW__) && defined(__AVX512VL__)
+        const __m256i nib = _mm256_set1_epi16(0x0F0F);
+        __m512i acc0 = _mm512_setzero_si512(), acc1 = _mm512_setzero_si512();
+        size_t i = 0;
+        for (; i + 64 <= d; i += 64) {
+            __m256i x0 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *) (c + (i >> 1))));
+            __m256i x1 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *) (c + (i >> 1) + 16)));
+            x0 = _mm256_and_si256(_mm256_or_si256(x0, _mm256_slli_epi16(x0, 4)), nib);
+            x1 = _mm256_and_si256(_mm256_or_si256(x1, _mm256_slli_epi16(x1, 4)), nib);
+            acc0 = _mm512_add_epi32(acc0, _mm512_madd_epi16(_mm512_cvtepu8_epi16(x0), _mm512_loadu_si512((const void *) (q + i))));
+            acc1 = _mm512_add_epi32(acc1, _mm512_madd_epi16(_mm512_cvtepu8_epi16(x1), _mm512_loadu_si512((const void *) (q + i + 32))));
+        }
+        for (; i < d; i += 32) {
+            size_t bytes = std::min<size_t>(16, (d - i + 1) >> 1);
+            __mmask16 k = (__mmask16) ((1u << bytes) - 1);
+            __m256i x0 = _mm256_cvtepu8_epi16(_mm_maskz_loadu_epi8(k, (const void *) (c + (i >> 1))));
+            x0 = _mm256_and_si256(_mm256_or_si256(x0, _mm256_slli_epi16(x0, 4)), nib);
+            acc0 = _mm512_add_epi32(acc0, _mm512_madd_epi16(_mm512_cvtepu8_epi16(x0), _mm512_loadu_si512((const void *) (q + i))));
+        }
+        return _mm512_reduce_add_epi32(_mm512_add_epi32(acc0, acc1));
+#elif defined(__AVX2__)
+        // 16 code bytes -> 32 nibbles in index order (even index = low nibble), then
+        // two madd steps against the int16 query. The tail is copied into a zeroed
+        // buffer, so nothing past the code is read.
+        const __m256i nib = _mm256_set1_epi16(0x0F0F);
+        __m256i acc = _mm256_setzero_si256();
+        for (size_t i = 0; i < d; i += 32) {
+            __m128i raw;
+            if (i + 32 <= d) {
+                raw = _mm_loadu_si128((const __m128i *) (c + (i >> 1)));
+            } else {
+                alignas(16) unsigned char tail[16] = {0};
+                memcpy(tail, c + (i >> 1), (d - i + 1) >> 1);
+                raw = _mm_load_si128((const __m128i *) tail);
+            }
+            __m256i x = _mm256_cvtepu8_epi16(raw);
+            x = _mm256_and_si256(_mm256_or_si256(x, _mm256_slli_epi16(x, 4)), nib);
+            __m256i lo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(x));
+            __m256i hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(x, 1));
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(lo, _mm256_loadu_si256((const __m256i *) (q + i))));
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(hi, _mm256_loadu_si256((const __m256i *) (q + i + 16))));
+        }
+        __m128i s = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+        s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+        s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+        return _mm_cvtsi128_si32(s);
+#else
+        int32_t res = 0;
+        for (size_t i = 0; i < d; i++) res += (int32_t) q[i] * (int32_t) ((c[i >> 1] >> ((i & 1) * 4)) & 15);
+        return res;
+#endif
+    }
+
+    // Kernel for 8-bit codes times the query quantized to int16 (used from
+    // kQuantIntMinDim on). q must be zero-padded to a multiple of 32 entries; the
+    // tail is loaded with a mask, so nothing past the code is read.
+    static inline int32_t quantDot8I16(const int16_t *q, const unsigned char *c, size_t d) {
+#if defined(USE_AVX512) && defined(__AVX512BW__) && defined(__AVX512VL__)
+        __m512i acc0 = _mm512_setzero_si512(), acc1 = _mm512_setzero_si512();
+        size_t i = 0;
+        for (; i + 64 <= d; i += 64) {
+            __m512i v0 = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *) (c + i)));
+            __m512i v1 = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *) (c + i + 32)));
+            acc0 = _mm512_add_epi32(acc0, _mm512_madd_epi16(v0, _mm512_loadu_si512((const void *) (q + i))));
+            acc1 = _mm512_add_epi32(acc1, _mm512_madd_epi16(v1, _mm512_loadu_si512((const void *) (q + i + 32))));
+        }
+        for (; i < d; i += 32) {
+            size_t rem = std::min<size_t>(32, d - i);
+            __mmask32 k = (__mmask32) (rem == 32 ? 0xFFFFFFFFu : ((1u << rem) - 1));
+            __m512i v0 = _mm512_cvtepu8_epi16(_mm256_maskz_loadu_epi8(k, (const void *) (c + i)));
+            acc0 = _mm512_add_epi32(acc0, _mm512_madd_epi16(v0, _mm512_loadu_si512((const void *) (q + i))));
+        }
+        return _mm512_reduce_add_epi32(_mm512_add_epi32(acc0, acc1));
+#else
+        int32_t res = 0;
+        for (size_t i = 0; i < d; i++) res += (int32_t) q[i] * (int32_t) c[i];
+        return res;
+#endif
+    }
+
+    // Largest |q| step for the int16 query so that the int32 sum over d codes of
+    // value <= levels cannot overflow (at most 32767).
+    static inline float quantInt16Limit(size_t d, float levels) {
+        double lim = 2147483647.0 / (levels * (double) std::max<size_t>(d, 1));
+        return (float) std::min(32767.0, std::floor(lim));
+    }
+
+    // A query prepared for distance estimation against the quantized codes.
+    struct QuantQuery {
+        const unsigned char *codes;
+        size_t stride, d;
+        bool four_bit, int8;
+        std::vector<float> qbuf;
+        std::vector<int16_t> qi;
+        const float *qv;
+        float A, B, Sq{0}, inv_scale{1.0f};
+
+        QuantQuery(const HierarchicalNSW *h, const void *data_point)
+            : codes(h->quant_codes_), stride(h->quant_stride_), d(h->quant_dim_), four_bit(h->quant_bits_ == 4),
+              int8(h->quant_bits_ == 8 && h->quant_dim_ >= kQuantIntMinDim) {
+            const float *q = (const float *) data_point;
+            const float *mean = h->quant_mean_.data();
+            qv = q;
+            if (h->quant_metric_ == QUANT_L2) {
+                qbuf.resize(d);
+                float qn = 0;
+                for (size_t j = 0; j < d; j++) {
+                    float t = q[j] - mean[j];
+                    qbuf[j] = t;
+                    Sq += t;
+                    qn += t * t;
+                }
+                qv = qbuf.data();
+                A = qn;
+                B = -2.0f;
+            } else {
+                float qmu = 0;
+                for (size_t j = 0; j < d; j++) {
+                    Sq += q[j];
+                    qmu += q[j] * mean[j];
+                }
+                A = 1.0f - qmu;
+                B = -1.0f;
+            }
+            if (four_bit || int8) {  // integer kernels take the query quantized to int16
+                float qmax = 0;
+                for (size_t j = 0; j < d; j++) qmax = std::max(qmax, std::fabs(qv[j]));
+                float scale = qmax > 0 ? quantInt16Limit(d, four_bit ? 15.0f : 255.0f) / qmax : 1.0f;
+                inv_scale = 1.0f / scale;
+                qi.assign((d + 31) & ~(size_t) 31, 0);
+                for (size_t j = 0; j < d; j++) qi[j] = (int16_t) std::lrint(qv[j] * scale);
+            }
+        }
+
+        enum Kernel { KERNEL_FLOAT = 0, KERNEL_I16_8BIT = 1, KERNEL_I16_4BIT = 2 };
+        int kernel() const { return four_bit ? KERNEL_I16_4BIT : int8 ? KERNEL_I16_8BIT : KERNEL_FLOAT; }
+
+        // Kernel fixed at compile time, so the hot loop has no per-distance dispatch.
+        template <int K>
+        inline float dist(tableint id) const {
+            const unsigned char *p = codes + (size_t) id * stride;
+            float h[3];
+            memcpy(h, p, sizeof(h));
+            float dot = K == KERNEL_I16_4BIT ? (float) quantDot4(qi.data(), p + kQuantHeader, d) * inv_scale
+                      : K == KERNEL_I16_8BIT ? (float) quantDot8I16(qi.data(), p + kQuantHeader, d) * inv_scale
+                                             : quantDot(qv, p + kQuantHeader, d);
+            return A + B * (h[0] * Sq + h[1] * dot) + h[2];
+        }
+
+        inline float operator()(tableint id) const {
+            switch (kernel()) {
+                case KERNEL_I16_4BIT: return dist<KERNEL_I16_4BIT>(id);
+                case KERNEL_I16_8BIT: return dist<KERNEL_I16_8BIT>(id);
+                default: return dist<KERNEL_FLOAT>(id);
+            }
+        }
+    };
+
+    // Fraction of the exact search's top-k that the quantized search also returns at the
+    // same ef, measured with stored elements as queries. 1.0 means the codes cost no recall.
+    // Must not run concurrently with other operations on the index.
+    float quantizedAgreement(size_t samples = 256, size_t k = 10, size_t ef = 50) {
+        if (!quant_codes_ || cur_element_count <= k) return 1.0f;
+        size_t n = cur_element_count;
+        size_t step = std::max<size_t>(1, n / samples);
+        size_t saved_ef = ef_;
+        unsigned char *saved_codes = quant_codes_;
+        ef_ = std::max(ef, k);
+        size_t hits = 0, total = 0;
+        for (size_t id = 0; id < n; id += step) {
+            const void *q = getDataByInternalId((tableint) id);
+            quant_codes_ = nullptr;
+            auto exact = this->searchKnn(q, k);
+            quant_codes_ = saved_codes;
+            auto quant = this->searchKnn(q, k);
+            std::vector<labeltype> a;
+            while (!exact.empty()) { a.push_back(exact.top().second); exact.pop(); }
+            while (!quant.empty()) {
+                hits += std::find(a.begin(), a.end(), quant.top().second) != a.end();
+                quant.pop();
+            }
+            total += a.size();
+        }
+        ef_ = saved_ef;
+        return total ? (float) hits / total : 1.0f;
+    }
+
+    // Base-layer search over the quantized codes. Returns up to ef candidates
+    // with approximate distances; the caller re-ranks them exactly.
+    std::vector<std::pair<float, tableint>>
+    searchBaseLayerSTQuant(tableint ep_id, const void *data_point, size_t ef) const {
+        const QuantQuery q(this, data_point);
+        switch (q.kernel()) {
+            case QuantQuery::KERNEL_I16_4BIT: return searchBaseLayerSTQuantK<QuantQuery::KERNEL_I16_4BIT>(ep_id, q, ef);
+            case QuantQuery::KERNEL_I16_8BIT: return searchBaseLayerSTQuantK<QuantQuery::KERNEL_I16_8BIT>(ep_id, q, ef);
+            default: return searchBaseLayerSTQuantK<QuantQuery::KERNEL_FLOAT>(ep_id, q, ef);
+        }
+    }
+
+    template <int K>
+    std::vector<std::pair<float, tableint>>
+    searchBaseLayerSTQuantK(tableint ep_id, const QuantQuery &q, size_t ef) const {
+        auto qdist = [&q](tableint id) { return q.template dist<K>(id); };
+        const unsigned char *codes = quant_codes_;
+        const size_t stride = quant_stride_;
+        const size_t code_bytes = kQuantHeader + quantCodeBytes();
+
+        VisitedList *vl = visited_list_pool_->getFreeVisitedList();
+        vl_type *visited_array = vl->mass;
+        vl_type visited_array_tag = vl->curV;
+        std::vector<tableint> unvisited(maxM0_ + 1);
+
+        typedef std::pair<float, tableint> Item;
+        std::priority_queue<Item> top_candidates;
+        std::priority_queue<Item> candidate_set;
+
+        float lowerBound = qdist(ep_id);
+        top_candidates.emplace(lowerBound, ep_id);
+        candidate_set.emplace(-lowerBound, ep_id);
+        visited_array[ep_id] = visited_array_tag;
+
+        while (!candidate_set.empty()) {
+            Item current = candidate_set.top();
+            if (-current.first > lowerBound) break;
+            candidate_set.pop();
+
+            int *data = (int *) get_linklist0(current.second);
+            size_t size = getListCount((linklistsizeint *) data);
+            size_t unvisited_count = 0;
+            for (size_t j = 1; j <= size; j++) {
+                tableint candidate_id = *(data + j);
+                // branch-free: about half of the neighbors are already visited, which is hard to predict
+                unvisited[unvisited_count] = candidate_id;
+                unvisited_count += (visited_array[candidate_id] != visited_array_tag);
+                visited_array[candidate_id] = visited_array_tag;
+            }
+#if defined(USE_SSE) && HNSWLIB_USE_PREFETCH
+            for (size_t j = 0; j < unvisited_count && j < HNSWLIB_PREFETCH_LOOKAHEAD; j++) {
+                const char *v = (const char *) codes + (size_t) unvisited[j] * stride;
+                for (size_t l = 0; l < code_bytes; l += 64) _mm_prefetch(v + l, _MM_HINT_T0);
+            }
+#endif
+            for (size_t j = 0; j < unvisited_count; j++) {
+                tableint candidate_id = unvisited[j];
+#if defined(USE_SSE) && HNSWLIB_USE_PREFETCH
+                if (j + HNSWLIB_PREFETCH_LOOKAHEAD < unvisited_count) {
+                    const char *v = (const char *) codes + (size_t) unvisited[j + HNSWLIB_PREFETCH_LOOKAHEAD] * stride;
+                    for (size_t l = 0; l < code_bytes; l += 64) _mm_prefetch(v + l, _MM_HINT_T0);
+                }
+#endif
+                float dist = qdist(candidate_id);
+                if (top_candidates.size() < ef || lowerBound > dist) {
+                    candidate_set.emplace(-dist, candidate_id);
+#if defined(USE_SSE) && HNSWLIB_USE_PREFETCH
+                    {  // prefetch the whole neighbor list of the new candidate (its vector is not touched here)
+                        const char *ll = data_level0_memory_ + (size_t) candidate_id * size_data_per_element_ + offsetLevel0_;
+                        for (size_t l = 0; l < size_links_level0_; l += 64) _mm_prefetch(ll + l, _MM_HINT_T0);
+                    }
+#endif
+                    top_candidates.emplace(dist, candidate_id);
+                    if (top_candidates.size() > ef) top_candidates.pop();
+                    lowerBound = top_candidates.top().first;
+                }
+            }
+        }
+        visited_list_pool_->releaseVisitedList(vl);
+
+        std::vector<Item> out(top_candidates.size());
+        for (size_t i = out.size(); i-- > 0;) {
+            out[i] = top_candidates.top();
+            top_candidates.pop();
+        }
+        return out;  // ascending by approximate distance
     }
 
 
@@ -741,6 +1237,12 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         char * data_level0_memory_new = (char *) realloc(data_level0_memory_, new_max_elements * size_data_per_element_);
         if (data_level0_memory_new == nullptr)
             return Status("Not enough memory: resizeIndex failed to allocate base layer");
+        if (quant_codes_) {
+            unsigned char *codes_new = (unsigned char *) realloc(quant_codes_, new_max_elements * quant_stride_);
+            if (codes_new == nullptr)
+                return Status("Not enough memory: resizeIndex failed to allocate quantized codes");
+            quant_codes_ = codes_new;
+        }
         data_level0_memory_ = data_level0_memory_new;
         adviseHugePages(data_level0_memory_, new_max_elements * size_data_per_element_);
 
@@ -1168,6 +1670,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     Status updatePoint(const void *dataPoint, tableint internalId, float updateNeighborProbability) {
         // update the feature vector associated with existing point with new vector
         memcpy(getDataByInternalId(internalId), dataPoint, data_size_);
+        if (quant_codes_) encodeQuantized(internalId);
 
         int maxLevelCopy = maxlevel_;
         tableint entryPointCopy = enterpoint_node_;
@@ -1398,6 +1901,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         // Initialisation of the data and label
         setExternalLabel(cur_c, label);
         memcpy(getDataByInternalId(cur_c), data_point, data_size_);
+        if (quant_codes_) encodeQuantized(cur_c);
 
         if (curlevel) {
             linkLists_[cur_c] = (char *) malloc(size_links_per_element_ * curlevel + 1);
@@ -1511,6 +2015,30 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
 
         std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst> top_candidates;
         bool bare_bone_search = !num_deleted_ && !isIdAllowed;
+        if (bare_bone_search && quant_codes_) {
+            // Traverse on compact codes, then re-rank the candidates exactly.
+            std::vector<std::pair<float, tableint>> approx = searchBaseLayerSTQuant(currObj, query_data, std::max(ef_, k));
+            // Optionally re-rank only the best k * factor candidates (by approximate distance).
+            if (quant_rerank_factor_ > 0 && approx.size() > k * quant_rerank_factor_)
+                approx.resize(k * quant_rerank_factor_);
+            std::vector<std::pair<dist_t, tableint>> exact(approx.size());
+            for (size_t i = 0; i < approx.size(); i++) {
+#if defined(USE_SSE) && HNSWLIB_USE_PREFETCH
+                if (i + HNSWLIB_PREFETCH_LOOKAHEAD < approx.size()) {
+                    const char *v = getDataByInternalId(approx[i + HNSWLIB_PREFETCH_LOOKAHEAD].second);
+                    for (size_t l = 0; l < data_size_ && l < (size_t)HNSWLIB_PREFETCH_MAX_LINES * 64; l += 64)
+                        _mm_prefetch(v + l, _MM_HINT_T0);
+                }
+#endif
+                exact[i] = std::make_pair(
+                    fstdistfunc_(query_data, getDataByInternalId(approx[i].second), dist_func_param_), approx[i].second);
+            }
+            size_t keep = std::min(k, exact.size());
+            std::partial_sort(exact.begin(), exact.begin() + keep, exact.end());
+            for (size_t i = 0; i < keep; i++)
+                result.push(std::pair<dist_t, labeltype>(exact[i].first, getExternalLabel(exact[i].second)));
+            return result;
+        }
         if (bare_bone_search) {
             top_candidates = searchBaseLayerST<true>(
                     currObj, query_data, std::max(ef_, k), isIdAllowed);

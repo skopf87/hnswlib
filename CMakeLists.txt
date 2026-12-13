@@ -34,6 +34,7 @@ set(TEST_NAMES
     multivector_search_test
     no_exceptions_api_test
     prefetch_bounds_test
+    quantized_search_test
     resize_test
     searchKnnCloserFirst_test
     searchKnnWithFilter_test
