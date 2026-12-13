@@ -33,6 +33,7 @@ set(TEST_NAMES
     multiThreadLoad_test
     multivector_search_test
     no_exceptions_api_test
+    prefetch_bounds_test
     resize_test
     searchKnnCloserFirst_test
     searchKnnWithFilter_test
