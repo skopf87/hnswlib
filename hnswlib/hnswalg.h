@@ -15,7 +15,29 @@
 #include <random>
 #include <unordered_set>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 namespace hnswlib {
+// Hint the kernel to back a large allocation with transparent huge pages
+// (reduces TLB misses during the random accesses of graph traversal).
+// No-op where unsupported; can be disabled with -DHNSWLIB_USE_HUGEPAGES=0.
+#ifndef HNSWLIB_USE_HUGEPAGES
+#define HNSWLIB_USE_HUGEPAGES 1
+#endif
+static inline void adviseHugePages(void *ptr, size_t size) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE) && HNSWLIB_USE_HUGEPAGES
+    const size_t huge = (size_t)2 << 20;
+    if (ptr == nullptr || size < 2 * huge) return;
+    size_t begin = ((size_t)ptr + huge - 1) & ~(huge - 1);
+    size_t end = ((size_t)ptr + size) & ~(huge - 1);
+    if (end > begin) madvise((void *)begin, end - begin, MADV_HUGEPAGE);
+#else
+    (void)ptr; (void)size;
+#endif
+}
+
 typedef unsigned int tableint;
 constexpr tableint kInvalidInternalId = std::numeric_limits<tableint>::max();
 typedef unsigned int linklistsizeint;
@@ -130,6 +152,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         offsetLevel0_ = 0;
 
         data_level0_memory_ = (char *) malloc(max_elements_ * size_data_per_element_);
+        adviseHugePages(data_level0_memory_, max_elements_ * size_data_per_element_);
         if (data_level0_memory_ == nullptr) {
             HNSWLIB_THROW_RUNTIME_ERROR("Not enough memory to allocate for level 0");
         }
@@ -683,6 +706,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         if (data_level0_memory_new == nullptr)
             return Status("Not enough memory: resizeIndex failed to allocate base layer");
         data_level0_memory_ = data_level0_memory_new;
+        adviseHugePages(data_level0_memory_, new_max_elements * size_data_per_element_);
 
         // Reallocate all other layers
         char ** linkLists_new = (char **) realloc(linkLists_, sizeof(void *) * new_max_elements);
@@ -863,6 +887,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         input.seekg(pos, input.beg);
 
         data_level0_memory_ = (char *) malloc(max_elements * size_data_per_element_);
+        adviseHugePages(data_level0_memory_, max_elements * size_data_per_element_);
         if (data_level0_memory_ == nullptr)
             return Status("Not enough memory: loadIndex failed to allocate level0");
         input.read(data_level0_memory_, cur_element_count * size_data_per_element_);
