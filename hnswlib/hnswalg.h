@@ -277,6 +277,8 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         VisitedList *vl = visited_list_pool_->getFreeVisitedList();
         vl_type *visited_array = vl->mass;
         vl_type visited_array_tag = vl->curV;
+        std::vector<tableint> unvisited(std::max(maxM0_, maxM_) + 1);
+        const size_t prefetch_bytes = std::min<size_t>(data_size_, (size_t)HNSWLIB_PREFETCH_MAX_LINES * 64);
 
         std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst> top_candidates;
         std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst> candidateSet;
@@ -313,30 +315,37 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
             }
             size_t size = getListCount((linklistsizeint*)data);
             tableint *datal = (tableint *) (data + 1);
+
+            // Same two-pass scheme as in searchBaseLayerST: collect the unvisited
+            // neighbors branch-free, then compute distances while prefetching the
+            // vector a few neighbors ahead. Neighbors are evaluated in the same order
+            // as before, so the resulting graph is identical.
+            size_t unvisited_count = 0;
+            for (size_t j = 0; j < size; j++) {
+                tableint candidate_id = datal[j];
+                unvisited[unvisited_count] = candidate_id;
+                unvisited_count += (visited_array[candidate_id] != visited_array_tag);
+                visited_array[candidate_id] = visited_array_tag;
+            }
 #ifdef USE_SSE
 #if HNSWLIB_USE_PREFETCH
-            if (size > 0) {
-                _mm_prefetch((char *) (visited_array + *(data + 1)), _MM_HINT_T0);
-                _mm_prefetch((char *) (visited_array + *(data + 1) + 64), _MM_HINT_T0);
-                _mm_prefetch(getDataByInternalId(*datal), _MM_HINT_T0);
+            for (size_t j = 0; j < unvisited_count && j < HNSWLIB_PREFETCH_LOOKAHEAD; j++) {
+                const char *v = data_level0_memory_ + (size_t)unvisited[j] * size_data_per_element_ + offsetData_;
+                for (size_t l = 0; l < prefetch_bytes; l += 64) _mm_prefetch(v + l, _MM_HINT_T0);
             }
-            if (size > 1) _mm_prefetch(getDataByInternalId(*(datal + 1)), _MM_HINT_T0);
 #endif
 #endif
 
-            for (size_t j = 0; j < size; j++) {
-                tableint candidate_id = *(datal + j);
-//                    if (candidate_id == 0) continue;
+            for (size_t j = 0; j < unvisited_count; j++) {
+                tableint candidate_id = unvisited[j];
 #ifdef USE_SSE
 #if HNSWLIB_USE_PREFETCH
-                if (j + 1 < size) {  // datal[size] lies past the end of a full list
-                    _mm_prefetch((char *) (visited_array + *(datal + j + 1)), _MM_HINT_T0);
-                    _mm_prefetch(getDataByInternalId(*(datal + j + 1)), _MM_HINT_T0);
+                if (j + HNSWLIB_PREFETCH_LOOKAHEAD < unvisited_count) {
+                    const char *v = data_level0_memory_ + (size_t)unvisited[j + HNSWLIB_PREFETCH_LOOKAHEAD] * size_data_per_element_ + offsetData_;
+                    for (size_t l = 0; l < prefetch_bytes; l += 64) _mm_prefetch(v + l, _MM_HINT_T0);
                 }
 #endif
 #endif
-                if (visited_array[candidate_id] == visited_array_tag) continue;
-                visited_array[candidate_id] = visited_array_tag;
                 char *currObj1 = (getDataByInternalId(candidate_id));
 
                 dist_t dist1 = fstdistfunc_(data_point, currObj1, dist_func_param_);
@@ -344,7 +353,10 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                     candidateSet.emplace(-dist1, candidate_id);
 #ifdef USE_SSE
 #if HNSWLIB_USE_PREFETCH
-                    _mm_prefetch(getDataByInternalId(candidateSet.top().second), _MM_HINT_T0);
+                    if (layer == 0) {  // prefetch the whole neighbor list of the new candidate
+                        const char *ll = data_level0_memory_ + (size_t) candidate_id * size_data_per_element_ + offsetLevel0_;
+                        for (size_t l = 0; l < size_links_level0_; l += 64) _mm_prefetch(ll + l, _MM_HINT_T0);
+                    }
 #endif
 #endif
 
