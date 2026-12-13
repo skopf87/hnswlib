@@ -15,6 +15,13 @@
 #include <random>
 #include <unordered_set>
 
+#ifndef HNSWLIB_PREFETCH_LOOKAHEAD
+#define HNSWLIB_PREFETCH_LOOKAHEAD 4  // neighbors prefetched ahead of the distance computation
+#endif
+#ifndef HNSWLIB_PREFETCH_MAX_LINES
+#define HNSWLIB_PREFETCH_MAX_LINES 64  // cache lines prefetched per vector
+#endif
+
 #if defined(__linux__)
 #include <sys/mman.h>
 #endif
@@ -370,6 +377,8 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         VisitedList *vl = visited_list_pool_->getFreeVisitedList();
         vl_type *visited_array = vl->mass;
         vl_type visited_array_tag = vl->curV;
+        std::vector<tableint> unvisited(maxM0_ + 1);
+        const size_t prefetch_bytes = std::min<size_t>(data_size_, (size_t)HNSWLIB_PREFETCH_MAX_LINES * 64);
 
         std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst> top_candidates;
         std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst> candidate_set;
@@ -420,32 +429,38 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                 metric_distance_computations+=size;
             }
 
+            // Pass 1: collect the not-yet-visited neighbors (and mark them visited).
+            // Pass 2: compute distances while prefetching the complete vector of a
+            // neighbor a few steps ahead, so that the memory fetch overlaps with the
+            // distance computations instead of stalling each one.
+            size_t unvisited_count = 0;
+            for (size_t j = 1; j <= size; j++) {
+                tableint candidate_id = *(data + j);
+                // branch-free: about half of the neighbors are already visited, which is hard to predict
+                unvisited[unvisited_count] = candidate_id;
+                unvisited_count += (visited_array[candidate_id] != visited_array_tag);
+                visited_array[candidate_id] = visited_array_tag;
+            }
 #ifdef USE_SSE
 #if HNSWLIB_USE_PREFETCH
-            if (size > 0) {
-                _mm_prefetch((char *) (visited_array + *(data + 1)), _MM_HINT_T0);
-                _mm_prefetch((char *) (visited_array + *(data + 1) + 64), _MM_HINT_T0);
-                _mm_prefetch(data_level0_memory_ + (*(data + 1)) * size_data_per_element_ + offsetData_, _MM_HINT_T0);
-                _mm_prefetch((char *) (data + 2), _MM_HINT_T0);
+            for (size_t j = 0; j < unvisited_count && j < HNSWLIB_PREFETCH_LOOKAHEAD; j++) {
+                const char *v = data_level0_memory_ + (size_t)unvisited[j] * size_data_per_element_ + offsetData_;
+                for (size_t l = 0; l < prefetch_bytes; l += 64) _mm_prefetch(v + l, _MM_HINT_T0);
             }
 #endif
 #endif
 
-            for (size_t j = 1; j <= size; j++) {
-                int candidate_id = *(data + j);
-//                    if (candidate_id == 0) continue;
+            for (size_t j = 0; j < unvisited_count; j++) {
+                tableint candidate_id = unvisited[j];
 #ifdef USE_SSE
 #if HNSWLIB_USE_PREFETCH
-                if (j < size) {  // data[size + 1] lies past the end of a full list
-                    _mm_prefetch((char *) (visited_array + *(data + j + 1)), _MM_HINT_T0);
-                    _mm_prefetch(data_level0_memory_ + (*(data + j + 1)) * size_data_per_element_ + offsetData_,
-                                    _MM_HINT_T0);
+                if (j + HNSWLIB_PREFETCH_LOOKAHEAD < unvisited_count) {
+                    const char *v = data_level0_memory_ + (size_t)unvisited[j + HNSWLIB_PREFETCH_LOOKAHEAD] * size_data_per_element_ + offsetData_;
+                    for (size_t l = 0; l < prefetch_bytes; l += 64) _mm_prefetch(v + l, _MM_HINT_T0);
                 }
 #endif
 #endif
-                if (!(visited_array[candidate_id] == visited_array_tag)) {
-                    visited_array[candidate_id] = visited_array_tag;
-
+                {
                     char *currObj1 = (getDataByInternalId(candidate_id));
                     dist_t dist = fstdistfunc_(data_point, currObj1, dist_func_param_);
 
@@ -460,9 +475,10 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                         candidate_set.emplace(-dist, candidate_id);
 #ifdef USE_SSE
 #if HNSWLIB_USE_PREFETCH
-                        _mm_prefetch(data_level0_memory_ + candidate_set.top().second * size_data_per_element_ +
-                                        offsetLevel0_,  ///////////
-                                        _MM_HINT_T0);  ////////////////////////
+                        {  // prefetch the whole neighbor list of the new candidate
+                            const char *ll = data_level0_memory_ + (size_t) candidate_id * size_data_per_element_ + offsetLevel0_;
+                            for (size_t l = 0; l < size_links_level0_; l += 64) _mm_prefetch(ll + l, _MM_HINT_T0);
+                        }
 #endif
 #endif
 
